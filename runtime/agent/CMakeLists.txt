@@ -15,6 +15,13 @@ set_target_properties(bpftime-agent PROPERTIES CXX_STANDARD 20 LINK_DEPENDS ${CM
 
 if(UNIX AND NOT APPLE)
   target_link_options(bpftime-agent PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/agent.version)
+elseif(APPLE)
+  set_target_properties(bpftime-agent PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+  target_link_options(bpftime-agent PRIVATE
+    -Wl,-exported_symbol,_bpftime_agent_main
+    -Wl,-exported_symbol,_bpftime_agent_control)
 endif()
 
 if(${TEST_LCOV})
@@ -25,7 +32,11 @@ endif()
 # Force link VM compat libraries so constructor-based factory registration is retained
 if(${BPFTIME_UBPF_JIT})
   add_dependencies(bpftime-agent bpftime_ubpf_vm)
-  target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
+  if(APPLE)
+    target_sources(bpftime-agent PRIVATE $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
+  else()
+    target_link_options(bpftime-agent PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
+  endif()
   target_link_libraries(bpftime-agent PUBLIC bpftime_ubpf_vm)
 endif()
 
@@ -47,6 +58,10 @@ if(${BPFTIME_ENABLE_CUDA_ATTACH})
 endif()
 
 # Include directories
+if(APPLE)
+  target_include_directories(bpftime-agent BEFORE PRIVATE
+    ${CMAKE_SOURCE_DIR}/compat/darwin/include)
+endif()
 target_include_directories(bpftime-agent
   PRIVATE
   ../include
@@ -93,4 +108,6 @@ if(TARGET bpftime_trap_uprobe_attach_impl)
   target_link_libraries(bpftime-agent PUBLIC bpftime_trap_uprobe_attach_impl)
   target_compile_definitions(bpftime-agent PRIVATE BPFTIME_HAVE_TRAP_UPROBE_ATTACH=1)
 endif()
-target_link_options(bpftime-agent PUBLIC "-Wl,-export-dynamic")
+if(UNIX AND NOT APPLE)
+  target_link_options(bpftime-agent PUBLIC "-Wl,-export-dynamic")
+endif()

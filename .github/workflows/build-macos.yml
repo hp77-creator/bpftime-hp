@@ -72,16 +72,18 @@ jobs:
             -DBPFTIME_BUILD_MACOS_EXAMPLE=ON \
             -DBPFTIME_ENABLE_UNIT_TESTING=ON
 
-      # agent/syscall-server pull in Linux-only headers (asm/unistd.h,
-      # sys/epoll.h, GNU --whole-archive) and stay out of the Darwin gate.
-      - name: Build runtime, examples, bpftimetool and Frida tests
+      # syscall-server pulls in Linux-only headers (asm/unistd.h, sys/epoll.h)
+      # and stays out of the Darwin gate; bpftime-agent builds as a DYLD
+      # preload library alongside the CLI and native examples.
+      - name: Build runtime, agent, CLI, examples, bpftimetool and Frida tests
         run: |
           cmake --build build --target \
-            runtime runtime_library macos_uprobe_demo bpftimetool \
-            bpftime_frida_uprobe_attach_tests
+            runtime bpftime-agent bpftime-cli-cpp runtime_library \
+            macos_uprobe_demo macos_dyld_target macos_dyld_preload_test \
+            bpftimetool bpftime_frida_uprobe_attach_tests
 
-      - name: Run examples and Frida uprobe tests
+      - name: Run examples, DYLD preload and Frida uprobe tests
         run: |
           ctest --test-dir build \
-            -R '^(runtime_library_|macos_uprobe_demo_|bpftime_frida_uprobe_attach_tests$)' \
+            -R '^(runtime_library_|macos_uprobe_demo_|macos_dyld_preload_test$|bpftime_frida_uprobe_attach_tests$)' \
             --output-on-failure

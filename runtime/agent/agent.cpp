@@ -41,11 +41,13 @@ typedef int gboolean;
 #endif
 #include <cstdint>
 #include <dlfcn.h>
-#include <link.h>
 #ifdef __linux__
+#include <link.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "bpftime_agent_ipc.hpp"
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #endif
 #include "bpftime_shm.hpp"
 #include <spdlog/spdlog.h>
@@ -75,8 +77,10 @@ enum agent_init_state {
 static int initialized = AGENT_UNINITIALIZED;
 static std::atomic<pid_t> agent_init_pid{ 0 };
 static bool agent_session_attached = false;
-__attribute__((tls_model("initial-exec"))) static thread_local int
-	agent_loader_reentry_depth = 0;
+#ifdef __linux__
+__attribute__((tls_model("initial-exec")))
+#endif
+static thread_local int agent_loader_reentry_depth = 0;
 struct agent_loader_scope {
 	agent_loader_scope() noexcept { ++agent_loader_reentry_depth; }
 	~agent_loader_scope() noexcept { --agent_loader_reentry_depth; }
@@ -188,6 +192,7 @@ static agent_control_fn_t find_other_loaded_agent_control()
 		agent_control_fn_t found;
 	} ctx{ self_name, nullptr };
 
+#ifdef __linux__
 	dl_iterate_phdr(
 		[](struct dl_phdr_info *info, size_t, void *data) -> int {
 			auto *ctx = static_cast<FindCtx *>(data);
@@ -210,6 +215,27 @@ static agent_control_fn_t find_other_loaded_agent_control()
 			return 0;
 		},
 		&ctx);
+#elif defined(__APPLE__)
+	const uint32_t img_cnt = _dyld_image_count();
+	for (uint32_t i = 0; i < img_cnt; ++i) {
+		const char *img = _dyld_get_image_name(i);
+		if (!img || img[0] == '\0')
+			continue;
+		if (ctx.self_name && strcmp(img, ctx.self_name) == 0)
+			continue;
+		void *h = dlopen(img, RTLD_NOLOAD | RTLD_NOW);
+		if (!h)
+			continue;
+		auto sym =
+			(agent_control_fn_t)dlsym(h, "bpftime_agent_control");
+		if (sym && sym != &bpftime_agent_control) {
+			ctx.found = sym;
+			dlclose(h);
+			break;
+		}
+		dlclose(h);
+	}
+#endif
 
 	return ctx.found;
 }
@@ -475,7 +501,8 @@ syscall_hooker_func_t orig_hooker;
 
 static void bpftime_agent_main_impl(const gchar *data,
 				    gboolean *stay_resident);
-extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident);
+extern "C" __attribute__((visibility("default"))) void
+bpftime_agent_main(const gchar *data, gboolean *stay_resident);
 
 static void initialize_preloaded_agent()
 {
@@ -486,6 +513,7 @@ static void initialize_preloaded_agent()
 		SPDLOG_WARN("Unable to register bpftime process-exit cleanup");
 }
 
+#ifdef __linux__
 extern "C" int bpftime_hooked_main(int argc, char **argv, char **envp)
 {
 	initialize_preloaded_agent();
@@ -514,6 +542,22 @@ extern "C" int __libc_start_main(int (*main)(int, char **, char **), int argc,
 	return orig(bpftime_hooked_main, argc, argv, init, fini, rtld_fini,
 		    stack_end);
 }
+#elif defined(__APPLE__)
+// Under DYLD_INSERT_LIBRARIES on Darwin there is no __libc_start_main; run
+// process admission first (zero allocation) and initialize fail-open.
+__attribute__((constructor)) static void bpftime_darwin_preload_init() noexcept
+{
+	if (agent::should_skip_agent_process())
+		return;
+	if (__atomic_load_n(&initialized, __ATOMIC_ACQUIRE) !=
+	    AGENT_UNINITIALIZED)
+		return;
+	try {
+		initialize_preloaded_agent();
+	} catch (...) {
+	}
+}
+#endif
 // Simple "k=v" pairs separated by ';', space or tab. Each pair is split at
 // the first '=' and passed to the callback in original order; a callback
 // returning false stops the iteration.
@@ -949,10 +993,35 @@ static void bpftime_agent_main_impl(const gchar *data,
 		}
 }
 
-extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
+extern "C" __attribute__((visibility("default"))) void
+bpftime_agent_main(const gchar *data, gboolean *stay_resident)
 {
 	injected_with_frida = true;
 	bpftime_agent_main_impl(data, stay_resident);
+}
+
+static void retry_pending_uprobes_on_dlopen(const char *filename, int flags,
+					    void *handle, int depth_before,
+					    pid_t init_pid) noexcept
+{
+	const int saved_errno = errno;
+	if (handle && filename && !(flags & RTLD_NOLOAD) && depth_before == 0 &&
+	    getpid() == init_pid &&
+	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&
+	    global_ctx_constructed.load(std::memory_order_acquire)) {
+		try {
+			std::unique_lock<std::mutex> lock(detach_mutex,
+							  std::try_to_lock);
+			if (lock.owns_lock() && agent_session_attached) {
+				attach_callback_suppression_scope suppress;
+				(void)ctx_holder.ctx
+					.attach_uninstantiated_handlers(
+						bpftime_get_runtime_config());
+			}
+		} catch (...) {
+		}
+	}
+	errno = saved_errno;
 }
 
 #ifdef __linux__
@@ -976,26 +1045,34 @@ dlopen(const char *filename, int flags)
 	const int depth_before = agent_loader_reentry_depth;
 	agent_loader_scope loader_scope;
 	void *handle = real_dlopen(filename, flags);
-	const int saved_errno = errno;
-	if (handle && filename && !(flags & RTLD_NOLOAD) && depth_before == 0 &&
-	    getpid() == init_pid &&
-	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&
-	    global_ctx_constructed.load(std::memory_order_acquire)) {
-		try {
-			std::unique_lock<std::mutex> lock(detach_mutex,
-							  std::try_to_lock);
-			if (lock.owns_lock() && agent_session_attached) {
-				attach_callback_suppression_scope suppress;
-				(void)ctx_holder.ctx
-					.attach_uninstantiated_handlers(
-						bpftime_get_runtime_config());
-			}
-		} catch (...) {
-		}
-	}
-	errno = saved_errno;
+	retry_pending_uprobes_on_dlopen(filename, flags, handle, depth_before,
+					init_pid);
 	return handle;
 }
+#elif defined(__APPLE__)
+#define BPFTIME_DYLD_INTERPOSE(_replacement, _replacee)                        \
+	__attribute__((used)) static struct {                                  \
+		const void *replacement;                                       \
+		const void *replacee;                                          \
+	} _bpftime_interpose_##_replacee                                       \
+		__attribute__((section("__DATA,__interpose"))) = {             \
+			(const void *)(unsigned long)&_replacement,            \
+			(const void *)(unsigned long)&_replacee                \
+		};
+
+static void *bpftime_interposed_dlopen(const char *filename, int flags)
+{
+	const pid_t init_pid = agent_init_pid.load(std::memory_order_acquire);
+	if (init_pid == 0 || getpid() != init_pid)
+		return dlopen(filename, flags);
+	const int depth_before = agent_loader_reentry_depth;
+	agent_loader_scope loader_scope;
+	void *handle = dlopen(filename, flags);
+	retry_pending_uprobes_on_dlopen(filename, flags, handle, depth_before,
+					init_pid);
+	return handle;
+}
+BPFTIME_DYLD_INTERPOSE(bpftime_interposed_dlopen, dlopen)
 #endif
 
 // using definition for libbpf for syscall issues

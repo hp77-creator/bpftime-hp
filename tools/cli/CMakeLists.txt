@@ -21,7 +21,11 @@ target_link_libraries(bpftime-cli-cpp PRIVATE spdlog::spdlog ${FRIDA_CORE_INSTAL
 # Link the VM compat static libs exactly once via runtime to avoid duplicate symbols
 if(${BPFTIME_UBPF_JIT})
   add_dependencies(bpftime-cli-cpp bpftime_ubpf_vm)
-  target_link_options(bpftime-cli-cpp PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
+  if(APPLE)
+    target_sources(bpftime-cli-cpp PRIVATE $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
+  else()
+    target_link_options(bpftime-cli-cpp PUBLIC "-Wl,--whole-archive" "$<TARGET_FILE:bpftime_ubpf_vm>" "-Wl,--no-whole-archive")
+  endif()
   target_link_libraries(bpftime-cli-cpp PUBLIC bpftime_ubpf_vm)
 endif()
 if(${BPFTIME_LLVM_JIT})

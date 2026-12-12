@@ -13,6 +13,7 @@
 #include <unistd.h>
 #if __APPLE__
 #include <libproc.h>
+#include <mach-o/dyld.h>
 #endif
 static std::string get_executable_path()
 {
@@ -213,21 +214,45 @@ void *find_function_addr_by_name(const char *name)
 	return nullptr;
 }
 
+#if __APPLE__
+static std::string resolve_darwin_dyld_module_name(std::string_view module_name)
+{
+	if (module_name.empty())
+		return get_executable_path();
+	const uint32_t img_cnt = _dyld_image_count();
+	for (uint32_t i = 0; i < img_cnt; ++i) {
+		const char *img = _dyld_get_image_name(i);
+		if (!img)
+			continue;
+		if (module_name == img)
+			return img;
+		std::error_code ec;
+		if (std::filesystem::exists(img, ec) &&
+		    std::filesystem::equivalent(module_name, img, ec)) {
+			return img;
+		}
+	}
+	return std::string(module_name);
+}
+#endif
+
 void *get_module_base_addr(const char *module_name)
 {
 #if __APPLE__
-	// dyld/gum-darwin identifies the main executable by its full path;
-	// the Linux empty-string alias is unknown, so resolve it explicitly.
-	std::string exec_storage;
-	if (!module_name || module_name[0] == '\0') {
-		exec_storage = get_executable_path();
-		module_name = exec_storage.c_str();
-	}
-	gum_module_load(module_name, nullptr);
+	// dyld/gum-darwin identifies images by canonical dyld path; normalize
+	// empty string (main executable), relative paths, and symlinks.
+	std::string resolved = resolve_darwin_dyld_module_name(
+		module_name ? std::string_view(module_name) :
+			      std::string_view{});
+	if (auto addr = (void *)gum_module_find_base_address(resolved.c_str());
+	    addr != nullptr)
+		return addr;
+	gum_module_load(resolved.c_str(), nullptr);
+	return (void *)gum_module_find_base_address(resolved.c_str());
 #else
 	// On Linux gum_module_load() calls dlopen(); only inspect mapped DSOs.
-#endif
 	return (void *)gum_module_find_base_address(module_name);
+#endif
 }
 
 namespace {
@@ -275,9 +300,7 @@ bool module_contains_address(std::string_view module_name, uintptr_t address)
 {
 	AddressLookup lookup{address};
 #if __APPLE__
-	const std::string name = module_name.empty()
-					 ? get_executable_path()
-					 : std::string(module_name);
+	const std::string name = resolve_darwin_dyld_module_name(module_name);
 #else
 	const std::string name(module_name);
 #endif
@@ -299,9 +322,7 @@ bool module_contains_address(std::string_view module_name, uintptr_t address)
 uintptr_t module_mapped_extent(const std::string_view &module_name)
 {
 #if __APPLE__
-	const std::string name = module_name.empty()
-					 ? get_executable_path()
-					 : std::string(module_name);
+	const std::string name = resolve_darwin_dyld_module_name(module_name);
 #else
 	const std::string name(module_name);
 #endif

@@ -37,6 +37,9 @@ void stop_cuda_watcher_before_shm_unmap();
 } // namespace bpftime
 #endif
 #elif __APPLE__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include "bpftime_epoll.h"
 #endif
 #include <unistd.h>
@@ -168,7 +171,7 @@ shm_write_window_guard::~shm_write_window_guard() {
 shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 				       bool shared_non_blocking) noexcept
 {
-#if __linux__
+#if defined(__linux__) || defined(__APPLE__)
 	try {
 		std::string sanitized;
 		for (const unsigned char ch :
@@ -217,7 +220,7 @@ shm_lifecycle_lock::shm_lifecycle_lock(const char *shm_name,
 
 shm_lifecycle_lock::~shm_lifecycle_lock()
 {
-#if __linux__
+#if defined(__linux__) || defined(__APPLE__)
 	if (lock_fd >= 0) {
 		(void)flock(lock_fd, LOCK_UN);
 		close(lock_fd);

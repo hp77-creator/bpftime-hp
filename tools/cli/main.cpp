@@ -34,6 +34,7 @@
 #endif
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <mach-o/dyld.h>
 #include <cstdlib>
 #include <cerrno>
 #include <cstring>
@@ -47,7 +48,7 @@ constexpr const char *SYSCALL_SERVER_LIBRARY =
 	"libbpftime-syscall-server.dylib";
 constexpr const char *AGENT_TRANSFORMER_LIBRARY =
 	"libbpftime-agent-transformer.dylib";
-const char *strchrnul(const char *s, int c)
+static const char *bpftime_strchrnul(const char *s, int c)
 {
 	while (*s && *s != (char)c) {
 		s++;
@@ -56,17 +57,25 @@ const char *strchrnul(const char *s, int c)
 }
 int execvpe(const char *file, char *const argv[], char *const envp[])
 {
-	for (const char *path = getenv("PATH"); path && *path;
-	     path = strchr(path, ':') + 1) {
+	if (strchr(file, '/') != nullptr) {
+		execve(file, argv, envp);
+		return -1;
+	}
+	for (const char *path = getenv("PATH"); path && *path;) {
 		char buf[PATH_MAX];
-		const char *end = strchrnul(path, ':');
+		const char *end = bpftime_strchrnul(path, ':');
 		size_t len = end - path;
-		memcpy(buf, path, len);
-		buf[len] = '/';
-		strcpy(buf + len + 1, file);
-		execve(buf, argv, envp);
-		if (errno != ENOENT)
-			return -1;
+		if (len + 1 + strlen(file) + 1 <= sizeof(buf)) {
+			memcpy(buf, path, len);
+			buf[len] = '/';
+			strcpy(buf + len + 1, file);
+			execve(buf, argv, envp);
+			if (errno != ENOENT)
+				return -1;
+		}
+		if (*end == '\0')
+			break;
+		path = end + 1;
 	}
 	errno = ENOENT;
 	return -1;
@@ -101,6 +110,12 @@ static bool str_starts_with(const char *main, const char *pat)
 	return false;
 }
 
+#ifdef __APPLE__
+constexpr const char *PRELOAD_ENV_PREFIX = "DYLD_INSERT_LIBRARIES=";
+#else
+constexpr const char *PRELOAD_ENV_PREFIX = "LD_PRELOAD=";
+#endif
+
 static int run_command(const char *path, const std::vector<std::string> &argv,
 		       const char *ld_preload, const char *agent_so,
 		       const std::vector<std::string> &env_args,
@@ -116,7 +131,7 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 		if (enable_agent_ipc && setenv("BPFTIME_ENABLE_AGENT_IPC", "1", 0) != 0)
 			_exit(1);
 #endif
-		std::string ld_preload_str("LD_PRELOAD=");
+		std::string ld_preload_str(PRELOAD_ENV_PREFIX);
 		std::string agent_so_str("AGENT_SO=");
 		ld_preload_str += ld_preload;
 
@@ -135,7 +150,7 @@ static int run_command(const char *path, const std::vector<std::string> &argv,
 		}
 		bool ld_preload_set = false, agent_so_set = false;
 		for (auto &s : env_arr) {
-			if (str_starts_with(s, "LD_PRELOAD=")) {
+			if (str_starts_with(s, PRELOAD_ENV_PREFIX)) {
 				s = ld_preload_str.c_str();
 				ld_preload_set = true;
 			} else if (str_starts_with(s, "AGENT_SO=")) {
@@ -229,7 +244,7 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 #else
 		(void)drop_to;
 #endif
-		std::string ld_preload_str("LD_PRELOAD=");
+		std::string ld_preload_str(PRELOAD_ENV_PREFIX);
 		std::string agent_so_str("AGENT_SO=");
 		ld_preload_str += ld_preload;
 
@@ -248,7 +263,7 @@ static int spawn_command(const char *path, const std::vector<std::string> &argv,
 		}
 		bool ld_preload_set = false, agent_so_set = false;
 		for (auto &s : env_arr) {
-			if (str_starts_with(s, "LD_PRELOAD=")) {
+			if (str_starts_with(s, PRELOAD_ENV_PREFIX)) {
 				s = ld_preload_str.c_str();
 				ld_preload_set = true;
 			} else if (str_starts_with(s, "AGENT_SO=")) {
@@ -449,6 +464,15 @@ static std::optional<std::filesystem::path> current_exe_path()
 		return std::nullopt;
 	buf[(std::size_t)n] = '\0';
 	return std::filesystem::path(buf.data());
+#elif defined(__APPLE__)
+	uint32_t size = 0;
+	_NSGetExecutablePath(nullptr, &size);
+	if (size == 0)
+		return std::nullopt;
+	std::string buf(size, '\0');
+	if (_NSGetExecutablePath(buf.data(), &size) != 0)
+		return std::nullopt;
+	return std::filesystem::path(buf.c_str());
 #else
 	return std::nullopt;
 #endif
@@ -467,13 +491,19 @@ static std::optional<std::filesystem::path> find_build_root_from_exe()
 		if (candidate.empty())
 			continue;
 		auto agent = candidate / "runtime" / "agent" / AGENT_LIBRARY;
+		std::error_code ec;
+#if defined(__APPLE__)
+		if (std::filesystem::exists(agent, ec)) {
+			return candidate;
+		}
+#else
 		auto server = candidate / "runtime" / "syscall-server" /
 			      SYSCALL_SERVER_LIBRARY;
-		std::error_code ec;
 		if (std::filesystem::exists(agent, ec) &&
 		    std::filesystem::exists(server, ec)) {
 			return candidate;
 		}
+#endif
 	}
 	return std::nullopt;
 }
@@ -954,6 +984,11 @@ int main(int argc, const char **argv)
 		auto [executable_path, extra_args, env_args] =
 			extract_path_and_args(start_command, false, false);
 		if (start_command.get<bool>("enable-syscall-trace")) {
+#if defined(__APPLE__)
+			spdlog::error(
+				"Syscall trace mode is only supported on Linux");
+			return 1;
+#else
 			auto transformer_path = resolve_library_path_or_exit(
 				install_path, AGENT_TRANSFORMER_LIBRARY,
 				std::filesystem::path("attach") /
@@ -964,6 +999,7 @@ int main(int argc, const char **argv)
 			return run_command(executable_path.c_str(), extra_args,
 					   transformer_path.c_str(),
 					   agent_path.c_str(), env_args, true);
+#endif
 		} else {
 			// agent_path += ":/usr/lib/libclient.so";
 			return run_command(executable_path.c_str(), extra_args,

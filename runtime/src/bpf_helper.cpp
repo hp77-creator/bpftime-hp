@@ -15,6 +15,7 @@
 #include <system_error>
 #if __APPLE__
 #include <cstdint>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -878,9 +879,17 @@ read_current_comm_fallback(uint64_t buf, uint64_t size)
 	// value, which re-enters the allocator and can self-deadlock. The
 	// fallback path resolves the name into a stack buffer without heap.
 	char strbuf[PATH_MAX];
+#if __APPLE__
+	int len = proc_pidpath(getpid(), strbuf, sizeof(strbuf));
+	if (len <= 0)
+		return 1;
+	if ((size_t)len >= sizeof(strbuf))
+		len = (int)sizeof(strbuf) - 1;
+#else
 	auto len = readlink("/proc/self/exe", strbuf, std::size(strbuf) - 1);
 	if (len == -1)
 		return 1;
+#endif
 	strbuf[len] = 0;
 	const char *filename = strbuf;
 	for (decltype(len) index = 0; index < len; ++index) {

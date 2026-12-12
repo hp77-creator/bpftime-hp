@@ -193,11 +193,6 @@ if(BPFTIME_BUILD_RUNTIME_LIBRARY_EXAMPLE)
   add_subdirectory(example/runtime_library)
 endif()
 
-option(BPFTIME_BUILD_MACOS_EXAMPLE "Build the macOS userspace uprobe + eBPF map example" OFF)
-if(BPFTIME_BUILD_MACOS_EXAMPLE)
-  add_subdirectory(example/macos)
-endif()
-
 # option to use probe read/write checks
 if(ENABLE_PROBE_READ_CHECK)
   target_compile_definitions(runtime PRIVATE ENABLE_PROBE_READ_CHECK=1)
@@ -275,6 +270,11 @@ endif()
 
 add_subdirectory(tools)
 
+option(BPFTIME_BUILD_MACOS_EXAMPLE "Build the macOS userspace uprobe + eBPF map example" OFF)
+if(BPFTIME_BUILD_MACOS_EXAMPLE)
+  add_subdirectory(example/macos)
+endif()
+
 if(${BUILD_ATTACH_IMPL_EXAMPLE})
   add_subdirectory(example/attach_implementation)
 endif()
@@ -286,10 +286,14 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 set(DEST_DIR "$ENV{HOME}/.bpftime")
 
-if(${BPFTIME_BUILD_WITH_LIBBPF} AND BPFTIME_ENABLE_FRIDA)
-  install(TARGETS bpftime-agent bpftime_text_segment_transformer bpftime-syscall-server CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ${DEST_DIR})
-elseif(TARGET bpftime-agent)
-  install(TARGETS bpftime-agent bpftime-syscall-server CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ${DEST_DIR})
+if(TARGET bpftime-agent)
+  install(TARGETS bpftime-agent CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ${DEST_DIR})
+endif()
+if(TARGET bpftime_text_segment_transformer)
+  install(TARGETS bpftime_text_segment_transformer CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ${DEST_DIR})
+endif()
+if(TARGET bpftime-syscall-server)
+  install(TARGETS bpftime-syscall-server CONFIGURATIONS Release Debug RelWithDebInfo DESTINATION ${DEST_DIR})
 endif()
 
 # add_subdirectory(./example/mix-schedule-mnist/cpu)

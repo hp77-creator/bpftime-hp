@@ -32,3 +32,33 @@ if(BPFTIME_ENABLE_UNIT_TESTING)
     set_tests_properties(macos_uprobe_demo_${mode} PROPERTIES TIMEOUT 60)
   endforeach()
 endif()
+
+if(APPLE AND TARGET bpftime-agent AND TARGET bpftime-cli-cpp)
+  add_executable(macos_dyld_target dyld_target.cpp)
+  set_target_properties(macos_dyld_target PROPERTIES CXX_STANDARD 20)
+
+  add_executable(macos_dyld_preload_test dyld_preload_test.cpp
+    $<TARGET_OBJECTS:bpftime_ubpf_vm_obj>)
+  target_include_directories(macos_dyld_preload_test PRIVATE
+    ${FRIDA_UPROBE_ATTACH_IMPL_INCLUDE}
+    ${BASE_ATTACH_IMPL_INCLUDE})
+  target_link_libraries(macos_dyld_preload_test PRIVATE
+    runtime
+    bpftime_frida_uprobe_attach_impl)
+  set_target_properties(macos_dyld_preload_test PROPERTIES CXX_STANDARD 20)
+  add_dependencies(macos_dyld_preload_test
+    bpftime-agent
+    bpftime-cli-cpp
+    macos_dyld_target
+    bpftime_macos_demo_target)
+
+  if(BPFTIME_ENABLE_UNIT_TESTING)
+    add_test(NAME macos_dyld_preload_test
+      COMMAND macos_dyld_preload_test
+        $<TARGET_FILE:bpftime-agent>
+        $<TARGET_FILE:macos_dyld_target>
+        $<TARGET_FILE:bpftime_macos_demo_target>
+        $<TARGET_FILE:bpftime-cli-cpp>)
+    set_tests_properties(macos_dyld_preload_test PROPERTIES TIMEOUT 60)
+  endif()
+endif()

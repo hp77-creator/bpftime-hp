@@ -15,6 +15,30 @@
 #include <fstream>
 #if __APPLE__
 #include <mach-o/dyld.h>
+#include <string_view>
+
+namespace
+{
+bool darwin_dyld_has_image(std::string_view module_name)
+{
+	// Darwin has no /proc/self/maps; dyld owns the loaded image list.
+	// Match by exact path or same filesystem object (symlinks such as
+	// /tmp -> /private/tmp).
+	const uint32_t img_cnt = _dyld_image_count();
+	for (uint32_t i = 0; i < img_cnt; ++i) {
+		const char *img = _dyld_get_image_name(i);
+		if (!img)
+			continue;
+		std::error_code ec;
+		if (module_name == img ||
+		    (std::filesystem::exists(img, ec) &&
+		     std::filesystem::equivalent(module_name, img, ec))) {
+			return true;
+		}
+	}
+	return false;
+}
+} // namespace
 #endif
 #include <memory>
 #include <string>
@@ -191,23 +215,7 @@ int frida_attach_impl::create_attach_with_ebpf_callback(
 		if (!sub.module_name.empty()) {
 			bool ok = false;
 #if __APPLE__
-			// Darwin has no /proc/self/maps; dyld owns the loaded
-			// image list. Match by exact path or same filesystem
-			// object (symlinks such as /tmp -> /private/tmp).
-			const uint32_t img_cnt = _dyld_image_count();
-			for (uint32_t i = 0; i < img_cnt; ++i) {
-				const char *img = _dyld_get_image_name(i);
-				if (!img)
-					continue;
-				std::error_code ec;
-				if (sub.module_name == img ||
-				    (std::filesystem::exists(img, ec) &&
-				     std::filesystem::equivalent(
-					     sub.module_name, img, ec))) {
-					ok = true;
-					break;
-				}
-			}
+			ok = darwin_dyld_has_image(sub.module_name);
 #else
 			std::ifstream ifs("/proc/self/maps");
 			std::string line;
@@ -364,8 +372,9 @@ void *frida_attach_impl::call_attach_specific_function(const std::string& name,
 bool frida_attach_impl::is_module_mapped(const char *module_name) const
 {
 #if __APPLE__
-	(void)module_name;
-	return true;
+	if (!module_name || module_name[0] == '\0')
+		return true;
+	return darwin_dyld_has_image(module_name);
 #else
 	return get_module_base_addr(module_name) != nullptr;
 #endif
